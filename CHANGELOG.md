@@ -3,6 +3,24 @@
 All notable changes to this crate are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.17.0
+
+### Added — every data track's filesystem, BFS, and the bare HFS side of a hybrid track
+
+A BeOS 5 install CD carries an ISO 9660 track 1 with an HFS volume beside it, then its x86 and
+PowerPC BFS volumes as tracks 2 and 3. Only track 1's ISO side was offered.
+
+- `DiscImageInfo::track_filesystems`: every data track after the first, probed through its own
+  track-relative reader, as `TrackFilesystem { track, filesystem, volume_label, bytes }`. Filled for
+  BIN/CUE, CloneCD and CD CHDs.
+- `DiscImageInfo::open_track_reader(track)`: a cooked-sector reader over any data track, LBA 0 at
+  its first sector, so a consumer can browse it (`browse::open_filesystem_from_reader`) or hand it
+  to its own reader.
+- `FilesystemType::Bfs` (**breaking**: a new variant): the Be File System in either byte order, its
+  superblock at byte 512 (x86) or 0 (PowerPC). Detected only; there is no BFS browser here.
+- An HFS / HFS+ volume at byte 1024 of an ISO 9660 track with no Apple Partition Map is reported
+  in `hybrid_filesystems` at offset 0. Before, a hybrid needed an APM.
+
 ## 0.16.3
 
 ### Fixed — builds on Rust 1.73 (the macOS 10.7 toolchain)

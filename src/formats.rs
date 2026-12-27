@@ -244,6 +244,11 @@ pub enum FilesystemType {
     Opera,
     /// Xbox / Xbox 360 XDVDFS (little-endian, binary-tree directories).
     Xdvdfs,
+    /// The Be File System (BeOS / Haiku), in either byte order: BeOS install CDs carry an x86
+    /// (little-endian) and a PowerPC (big-endian) BFS volume as data tracks after the ISO one.
+    /// Detected only; a consumer browses it with its own BFS reader over
+    /// [`DiscImageInfo::open_track_reader`](crate::detect::DiscImageInfo::open_track_reader).
+    Bfs,
     /// The disc carries no filesystem *by design* — every track is Red Book
     /// audio, so there is nothing to browse and nothing wrong.
     ///
@@ -273,6 +278,7 @@ impl FilesystemType {
             Self::Wii => "Wii",
             Self::Cdi => "CD-i",
             Self::Opera => "3DO Opera",
+            Self::Bfs => "BFS",
             Self::Xdvdfs => "Xbox XDVDFS",
             Self::None => "None (audio only)",
             Self::Unknown => "Unknown",

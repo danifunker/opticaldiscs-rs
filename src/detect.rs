@@ -144,6 +144,11 @@ pub struct DiscImageInfo {
     /// `Apple_HFS` side that the primary [`filesystem`](Self::filesystem) (an
     /// ISO 9660 volume) hides. See [`HybridFilesystem`].
     pub hybrid_filesystems: Vec<HybridFilesystem>,
+    /// The filesystems of the data tracks after the first, in track order. A BeOS install CD
+    /// carries its x86 and PowerPC BFS volumes this way, after the ISO 9660 / HFS track 1. Open
+    /// one with [`open_track_reader`](Self::open_track_reader). Filled for BIN/CUE, CloneCD and
+    /// CD CHDs; empty when the disc has one data track.
+    pub track_filesystems: Vec<TrackFilesystem>,
     /// Volume label extracted from the filesystem, if available.
     pub volume_label: Option<String>,
     /// Capacity of the physical medium in bytes, when known.
@@ -272,6 +277,7 @@ impl DiscImageInfo {
             format,
             filesystem: FilesystemType::None,
             hybrid_filesystems: Vec::new(),
+            track_filesystems: Vec::new(),
             volume_label: None,
             media_size_bytes: None,
             pvd: None,
@@ -323,6 +329,7 @@ impl DiscImageInfo {
             format: DiscFormat::Nintendo,
             filesystem,
             hybrid_filesystems: Vec::new(),
+            track_filesystems: Vec::new(),
             volume_label: game.title.clone(),
             media_size_bytes: None,
             pvd: None,
@@ -396,6 +403,7 @@ impl DiscImageInfo {
             format,
             filesystem,
             hybrid_filesystems,
+            track_filesystems: Vec::new(),
             volume_label,
             // Only a physical medium has a capacity distinct from its content;
             // `open_physical` fills this in after the probe.
@@ -483,6 +491,20 @@ impl DiscImageInfo {
             toc,
         )?;
         info.tracks = disc_tracks;
+        let spans = crate::bincue::absolute_track_spans(tracks).map(|s| s.0);
+        for (i, t) in tracks.iter().enumerate() {
+            if !t.is_data() || t.track_no == data_track.track_no {
+                continue;
+            }
+            let frames = spans
+                .as_ref()
+                .and_then(|s| s.get(i))
+                .map_or(t.frame_count, |s| s.length_frames);
+            if let Ok(mut r) = BinCueSectorReader::open(t) {
+                info.track_filesystems
+                    .push(probe_track(&mut r, t.track_no, frames * 2048));
+            }
+        }
         Ok(info)
     }
 
@@ -723,6 +745,19 @@ impl DiscImageInfo {
             toc,
         )?;
         info.tracks = disc_tracks;
+        for t in chd_info
+            .tracks
+            .iter()
+            .filter(|t| t.is_data() && t.track_no != data_track.track_no)
+        {
+            if let Ok(mut r) = ChdSectorReader::open(path, t) {
+                info.track_filesystems.push(probe_track(
+                    &mut r,
+                    t.track_no,
+                    t.frames as u64 * 2048,
+                ));
+            }
+        }
         Ok(info)
     }
 
@@ -738,6 +773,105 @@ impl DiscImageInfo {
             "CHD support was not compiled in (rebuild with `--features chd`): {}",
             path.display()
         )))
+    }
+}
+
+/// One data track after the first, and what it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackFilesystem {
+    /// 1-based track number.
+    pub track: u32,
+    /// What the track's sectors hold, or [`FilesystemType::Unknown`].
+    pub filesystem: FilesystemType,
+    /// The volume's name, when the filesystem carries one.
+    pub volume_label: Option<String>,
+    /// The track's length in cooked (2048-byte) bytes.
+    pub bytes: u64,
+}
+
+/// What a data track holds, read through its own track-relative reader.
+fn probe_track(reader: &mut dyn SectorReader, track: u32, bytes: u64) -> TrackFilesystem {
+    let unknown = TrackFilesystem {
+        track,
+        filesystem: FilesystemType::Unknown,
+        volume_label: None,
+        bytes,
+    };
+    if let Some((fs, label)) = probe_bfs(reader) {
+        return TrackFilesystem {
+            filesystem: fs,
+            volume_label: label,
+            ..unknown
+        };
+    }
+    match probe_filesystem_opts(reader, false) {
+        Ok((fs, pvd)) if fs != FilesystemType::Unknown => {
+            let label = pvd
+                .map(|p| p.volume_id)
+                .or_else(|| probe_hfs_detail(reader, fs).2);
+            TrackFilesystem {
+                filesystem: fs,
+                volume_label: label,
+                ..unknown
+            }
+        }
+        _ => unknown,
+    }
+}
+
+/// A BFS superblock at byte 512 (x86, behind a boot block) or 0 (PowerPC), either byte order:
+/// `magic1` `'BFS1'` at +32, `fs_byte_order` `'BIGE'` at +36 in the volume's own order.
+pub(crate) fn probe_bfs(reader: &mut dyn SectorReader) -> Option<(FilesystemType, Option<String>)> {
+    let head = reader.read_bytes(0, 1024).ok()?;
+    for at in [512usize, 0] {
+        let sb = &head[at..at + 64];
+        let (m, o) = (&sb[32..36], &sb[36..40]);
+        let big = m == b"BFS1" && o == b"BIGE";
+        let little = m == b"1SFB" && o == b"EGIB";
+        if big || little {
+            let name = sb[..32].split(|&b| b == 0).next().unwrap_or(&[]);
+            let label = String::from_utf8_lossy(name).trim().to_string();
+            return Some((FilesystemType::Bfs, (!label.is_empty()).then_some(label)));
+        }
+    }
+    None
+}
+
+impl DiscImageInfo {
+    /// A cooked-sector reader over data track `track` (1-based), track-relative: LBA 0 is the
+    /// track's first sector. For BIN/CUE, CloneCD and CD CHDs.
+    pub fn open_track_reader(&self, track: u32) -> Result<Box<dyn SectorReader>> {
+        let missing = || OpticaldiscsError::UnsupportedFormat(format!("no data track {track}"));
+        match self.format {
+            DiscFormat::BinCue | DiscFormat::CloneCd => {
+                let tracks = match self.format {
+                    DiscFormat::CloneCd => crate::ccd::parse_ccd(&self.path)?,
+                    _ => {
+                        let cue = match self.path.extension().and_then(|e| e.to_str()) {
+                            Some(e) if e.eq_ignore_ascii_case("cue") => self.path.clone(),
+                            _ => self.path.with_extension("cue"),
+                        };
+                        parse_cue_tracks(&cue)?
+                    }
+                };
+                let t = tracks
+                    .iter()
+                    .find(|t| t.track_no == track && t.is_data())
+                    .ok_or_else(missing)?;
+                Ok(Box::new(BinCueSectorReader::open(t)?))
+            }
+            #[cfg(feature = "chd")]
+            DiscFormat::Chd => {
+                let chd = open_chd(&self.path)?;
+                let t = chd
+                    .tracks
+                    .iter()
+                    .find(|t| t.track_no == track && t.is_data())
+                    .ok_or_else(missing)?;
+                Ok(Box::new(ChdSectorReader::open(&self.path, t)?))
+            }
+            _ => Err(missing()),
+        }
     }
 }
 
@@ -939,7 +1073,7 @@ fn detect_hybrid_filesystems(
 ) -> Vec<HybridFilesystem> {
     let entries = match crate::apm::parse_partition_map(reader) {
         Ok(e) => e,
-        Err(_) => return Vec::new(), // no APM → not a hybrid Mac disc
+        Err(_) => return bare_hfs_beside_iso(reader, primary).into_iter().collect(),
     };
 
     let primary_is_hfs = matches!(primary, FilesystemType::Hfs | FilesystemType::HfsPlus);
@@ -974,6 +1108,42 @@ fn detect_hybrid_filesystems(
     }
 
     out
+}
+
+/// An HFS / HFS+ volume starting at byte 0 of an ISO 9660 track, with no partition map: its
+/// header at byte 1024 sits in the ISO system area. The BeOS 5 CDs are made this way.
+fn bare_hfs_beside_iso(
+    reader: &mut dyn SectorReader,
+    primary: FilesystemType,
+) -> Option<HybridFilesystem> {
+    if !matches!(
+        primary,
+        FilesystemType::Iso9660 | FilesystemType::Joliet | FilesystemType::HighSierra
+    ) {
+        return None;
+    }
+    let sig = reader.read_bytes(1024, 2).ok()?;
+    if !matches!(
+        u16::from_be_bytes([sig[0], sig[1]]),
+        0x4244 | 0x482B | 0x4858
+    ) {
+        return None;
+    }
+    let (fs, resolved) = resolve_apple_hfs(reader, 0);
+    let volume_label = match fs {
+        FilesystemType::Hfs => MasterDirectoryBlock::read_from(reader, 0)
+            .ok()
+            .map(|m| m.volume_name),
+        FilesystemType::HfsPlus => extract_volume_name_from_catalog(reader, resolved)
+            .ok()
+            .flatten(),
+        _ => return None,
+    };
+    Some(HybridFilesystem {
+        filesystem: fs,
+        volume_label,
+        partition_offset: 0,
+    })
 }
 
 /// Probe for an SGI Volume Header and, if present, find the byte offset of
@@ -1154,6 +1324,11 @@ pub(crate) fn probe_filesystem_opts(
         return Ok((FilesystemType::Ods2, None));
     }
 
+    // ── Try BFS — a BeOS disc whose first track is the BeOS volume ──────────
+    if probe_bfs(reader).is_some() {
+        return Ok((FilesystemType::Bfs, None));
+    }
+
     Ok((FilesystemType::Unknown, None))
 }
 
@@ -1185,6 +1360,54 @@ mod tests {
         let off = PVD_SECTOR as usize * SECTOR_SIZE as usize;
         img[off..off + 2048].copy_from_slice(&pvd);
         img
+    }
+
+    /// A BFS superblock (`name`, then `'BFS1'` and `'BIGE'` in the volume's order) at `at`.
+    fn bfs_track(at: usize, big: bool, name: &str) -> Vec<u8> {
+        let mut img = vec![0u8; 4 * SECTOR_SIZE as usize];
+        img[at..at + name.len()].copy_from_slice(name.as_bytes());
+        let (m, o) = match big {
+            true => (b"BFS1", b"BIGE"),
+            false => (b"1SFB", b"EGIB"),
+        };
+        img[at + 32..at + 36].copy_from_slice(m);
+        img[at + 36..at + 40].copy_from_slice(o);
+        img
+    }
+
+    #[test]
+    fn bfs_is_found_in_either_byte_order_at_512_or_0() {
+        let mut x86 = CursorReader(Cursor::new(bfs_track(512, false, "BeOS x86")));
+        assert_eq!(
+            probe_bfs(&mut x86),
+            Some((FilesystemType::Bfs, Some("BeOS x86".into())))
+        );
+        let mut ppc = CursorReader(Cursor::new(bfs_track(0, true, "BeOS 5 Pro Edition")));
+        let t = probe_track(&mut ppc, 3, 4 * 2048);
+        assert_eq!((t.track, t.filesystem), (3, FilesystemType::Bfs));
+        assert_eq!(t.volume_label.as_deref(), Some("BeOS 5 Pro Edition"));
+        let mut plain = CursorReader(Cursor::new(vec![0u8; 4 * SECTOR_SIZE as usize]));
+        assert_eq!(probe_bfs(&mut plain), None);
+    }
+
+    #[test]
+    fn a_bare_hfs_volume_beside_the_iso_is_a_hybrid_side() {
+        let mut img = iso_image_with_label("BEOS");
+        // An HFS MDB at byte 1024 with no partition map, as the BeOS 5 CDs carry it.
+        img[1024..1026].copy_from_slice(&0x4244u16.to_be_bytes());
+        img[1024 + 18..1024 + 20].copy_from_slice(&2048u32.to_be_bytes()[2..]);
+        img[1024 + 20..1024 + 24].copy_from_slice(&2048u32.to_be_bytes());
+        img[1024 + 36] = 4;
+        img[1024 + 37..1024 + 41].copy_from_slice(b"BeOS");
+        let mut r = CursorReader(Cursor::new(img));
+        let hybrids = detect_hybrid_filesystems(&mut r, FilesystemType::Iso9660);
+        assert_eq!(hybrids.len(), 1, "{hybrids:?}");
+        assert_eq!(hybrids[0].filesystem, FilesystemType::Hfs);
+        assert_eq!(hybrids[0].partition_offset, 0);
+        assert_eq!(hybrids[0].volume_label.as_deref(), Some("BeOS"));
+        // A pure HFS disc is its own primary, never its own hybrid side.
+        let mut r = CursorReader(Cursor::new(vec![0u8; 18 * 2048]));
+        assert!(detect_hybrid_filesystems(&mut r, FilesystemType::Hfs).is_empty());
     }
 
     #[test]
