@@ -64,7 +64,7 @@ impl DiscTrack {
 
     /// Playing time in seconds, or `None` if the length is unknown.
     pub fn duration_seconds(&self) -> Option<f64> {
-        (self.length_sectors > 0).then(|| self.length_sectors as f64 / 75.0)
+        (self.length_sectors > 0).then_some(self.length_sectors as f64 / 75.0)
     }
 }
 
